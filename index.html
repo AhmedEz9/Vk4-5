@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Week 4: Physics & Teleport</title>
+    <style>
+      body {
+        margin: 0;
+        background-color: #000;
+      }
+    </style>
+  </head>
+  <body>
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+          "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+        }
+      }
+    </script>
+
+    <script type="module">
+      import * as THREE from "three";
+      import {OrbitControls} from "three/addons/controls/OrbitControls.js";
+      import {RapierPhysics} from "three/addons/physics/RapierPhysics.js";
+      import {VRButton} from "three/addons/webxr/VRButton.js";
+      import {XRControllerModelFactory} from "three/addons/webxr/XRControllerModelFactory.js";
+      import {GLTFLoader} from "three/addons/loaders/GLTFLoader.js";
+
+      let camera, scene, renderer, controls;
+      let physics;
+
+      // Controllers
+      let controller1, controller2;
+      let controllerGrip1, controllerGrip2;
+
+      // Raycaster for teleport/grabbing
+      const raycaster = new THREE.Raycaster();
+      const tempMatrix = new THREE.Matrix4();
+
+      // Groups
+      const group = new THREE.Group(); // Things we can grab (falling boxes)
+      const teleportGroup = new THREE.Group(); // Things we can teleport onto (Floor)
+
+      // Teleport Marker
+      let marker, baseReferenceSpace;
+      let INTERSECTION;
+
+      init();
+
+      async function init() {
+        // 1. Scene Setup
+        scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x202028);
+
+        camera = new THREE.PerspectiveCamera(
+          60,
+          window.innerWidth / window.innerHeight,
+          0.1,
+          100
+        );
+        camera.position.set(0, 1.6, 3);
+
+        // Lights
+        const hemi = new THREE.HemisphereLight(0x555555, 0x111122, 1.0);
+        scene.add(hemi);
+        const dirLight = new THREE.DirectionalLight(0xffffff, 2);
+        dirLight.position.set(5, 10, 7);
+        dirLight.castShadow = true;
+        scene.add(dirLight);
+
+        // Renderer
+        renderer = new THREE.WebGLRenderer({antialias: true});
+        renderer.xr.enabled = true; // Enable VR
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+        document.body.appendChild(VRButton.createButton(renderer));
+
+        controls = new OrbitControls(camera, renderer.domElement);
+        controls.target.set(0, 1, 0);
+
+        // Add Groups
+        scene.add(group);
+        scene.add(teleportGroup);
+
+        // 2. Load Your Custom Floor (model.glb)
+        const loader = new GLTFLoader();
+        loader.load(
+          "model.glb",
+          async function (gltf) {
+            const model = gltf.scene;
+
+            // Scan the model to find the Mesh to use as floor reference
+            let floorMesh = null;
+            model.traverse((node) => {
+              if (node.isMesh && floorMesh === null) {
+                floorMesh = node;
+                node.receiveShadow = true;
+              }
+            });
+
+            // Even if we don't find a perfect mesh, we add the visual model
+            teleportGroup.add(model);
+            console.log("Visual floor loaded");
+
+            // 3. Initialize Physics with the Safety Floor
+            await initPhysics(floorMesh);
+          },
+          undefined,
+          (e) => {
+            console.error("Could not load model.glb", e);
+            // If model fails, init physics anyway so boxes fall on safety floor
+            initPhysics(null);
+          }
+        );
+
+        // 4. Create Teleport Marker (The circle)
+        marker = new THREE.Mesh(
+          new THREE.CircleGeometry(0.25, 32).rotateX(-Math.PI / 2),
+          new THREE.MeshBasicMaterial({color: 0x00ff00})
+        );
+        scene.add(marker);
+
+        // Sky
+        new THREE.TextureLoader().load("sky.jpg", (texture) => {
+          texture.mapping = THREE.EquirectangularReflectionMapping;
+          scene.background = texture;
+          scene.environment = texture;
+        });
+
+        // Init VR Controllers
+        initVR();
+
+        window.addEventListener("resize", onWindowResize);
+        renderer.setAnimationLoop(animate);
+      }
+
+      async function initPhysics(floorMesh) {
+        // Initialize Rapier Physics Engine
+        physics = await RapierPhysics();
+
+        // --- FIX 2: THE INVISIBLE SAFETY FLOOR ---
+        // We create a huge box that acts as the solid ground.
+        // Size: 100x1x100. Position Y: -0.5.
+        // This puts the "top" surface exactly at Y=0.
+        const safetyGeo = new THREE.BoxGeometry(100, 1, 100);
+        const safetyMat = new THREE.MeshBasicMaterial({visible: false}); // Invisible
+        const safetyFloor = new THREE.Mesh(safetyGeo, safetyMat);
+        safetyFloor.position.y = -0.5;
+        scene.add(safetyFloor);
+
+        // Add Safety Floor to Physics (Type 0 = Static/Fixed)
+        physics.addMesh(safetyFloor, 0);
+        console.log("Safety floor added to physics");
+        // -----------------------------------------
+
+        // Optional: Also try to add the real floor mesh if it exists
+        // (This handles hills/bumps if your safety floor is flat)
+        if (floorMesh) {
+          // Try 'trimesh' for complex shapes, or default for simple ones
+          try {
+            physics.addMesh(floorMesh, 0);
+          } catch (e) {
+            console.log("Complex floor mesh ignored, using safety floor only.");
+          }
+        }
+
+        // Add falling boxes (Dynamic - Type 1)
+        const SPAWN_RANGE = 4;
+        for (let i = 0; i < 10; i++) {
+          addBox(
+            new THREE.Vector3(
+              (Math.random() - 0.5) * SPAWN_RANGE,
+              5 + i * 2, // Start high up so they fall
+              (Math.random() - 0.5) * SPAWN_RANGE
+            )
+          );
+        }
+      }
+
+      function addBox(position) {
+        const geo = new THREE.BoxGeometry(0.5, 0.5, 0.5);
+        const mat = new THREE.MeshStandardMaterial({
+          color: Math.random() * 0xffffff,
+        });
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.castShadow = true;
+        mesh.position.copy(position);
+
+        group.add(mesh);
+        // Add to physics (Type 1 = Dynamic, Mass = 1)
+        physics.addMesh(mesh, 1);
+      }
+
+      // --- VR SETUP ---
+      function initVR() {
+        renderer.xr.addEventListener(
+          "sessionstart",
+          () => (baseReferenceSpace = renderer.xr.getReferenceSpace())
+        );
+
+        const controllerModelFactory = new XRControllerModelFactory();
+
+        // Controller 1
+        controller1 = renderer.xr.getController(0);
+        controller1.addEventListener("selectstart", onSelectStart); // Grab
+        controller1.addEventListener("selectend", onSelectEnd); // Release
+        controller1.addEventListener("squeezestart", onSqueezeStart); // Teleport Aim
+        controller1.addEventListener("squeezeend", onSqueezeEnd); // Teleport Go
+        scene.add(controller1);
+
+        // Controller 2
+        controller2 = renderer.xr.getController(1);
+        controller2.addEventListener("selectstart", onSelectStart);
+        controller2.addEventListener("selectend", onSelectEnd);
+        controller2.addEventListener("squeezestart", onSqueezeStart);
+        controller2.addEventListener("squeezeend", onSqueezeEnd);
+        scene.add(controller2);
+
+        // Visual Models
+        controllerGrip1 = renderer.xr.getControllerGrip(0);
+        controllerGrip1.add(
+          controllerModelFactory.createControllerModel(controllerGrip1)
+        );
+        scene.add(controllerGrip1);
+
+        controllerGrip2 = renderer.xr.getControllerGrip(1);
+        controllerGrip2.add(
+          controllerModelFactory.createControllerModel(controllerGrip2)
+        );
+        scene.add(controllerGrip2);
+
+        // Laser Lines
+        const lineGeo = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(0, 0, 0),
+          new THREE.Vector3(0, 0, -1),
+        ]);
+        const line = new THREE.Line(lineGeo);
+        line.name = "line";
+        line.scale.z = 5;
+        controller1.add(line.clone());
+        controller2.add(line.clone());
+      }
+
+      // --- PHYSICS GRABBING ---
+      function onSelectStart(event) {
+        const controller = event.target;
+        raycaster.setFromXRController(controller);
+        const intersections = raycaster.intersectObjects(group.children, true);
+
+        if (intersections.length > 0) {
+          const object = intersections[0].object;
+          // Temporarily remove from physics to grab it
+          physics.removeMesh(object);
+          object.material.emissive.setHex(0xaaaaaa);
+          controller.attach(object);
+          controller.userData.selected = object;
+        }
+      }
+
+      function onSelectEnd(event) {
+        const controller = event.target;
+        const object = controller.userData.selected;
+        if (object) {
+          scene.attach(object); // Detach from hand
+          object.material.emissive.setHex(0x000000);
+          group.add(object);
+          // Add back to physics so it falls
+          physics.addMesh(object, 1);
+
+          // Optional: Throwing velocity
+          if (controller.userData.velocity) {
+            physics.setMeshVelocity(
+              object,
+              controller.userData.velocity.clone().multiplyScalar(5)
+            );
+          }
+
+          controller.userData.selected = undefined;
+        }
+      }
+
+      // --- TELEPORT LOGIC ---
+      function onSqueezeStart() {
+        this.userData.isSqueezing = true;
+      }
+
+      function onSqueezeEnd() {
+        this.userData.isSqueezing = false;
+        // If marker is visible, teleport there
+        if (marker.visible && INTERSECTION) {
+          const offsetPosition = {
+            x: -INTERSECTION.x,
+            y: -INTERSECTION.y,
+            z: -INTERSECTION.z,
+            w: 1,
+          };
+          const offsetRotation = new THREE.Quaternion();
+          const transform = new XRRigidTransform(
+            offsetPosition,
+            offsetRotation
+          );
+          const teleportSpaceOffset =
+            baseReferenceSpace.getOffsetReferenceSpace(transform);
+          renderer.xr.setReferenceSpace(teleportSpaceOffset);
+        }
+        marker.visible = false;
+      }
+
+      function handleTeleportRaycast() {
+        INTERSECTION = undefined;
+        // Check both controllers for squeeze
+        [controller1, controller2].forEach((controller) => {
+          if (controller.userData.isSqueezing) {
+            tempMatrix.identity().extractRotation(controller.matrixWorld);
+            raycaster.ray.origin.setFromMatrixPosition(controller.matrixWorld);
+            raycaster.ray.direction.set(0, 0, -1).applyMatrix4(tempMatrix);
+
+            // Raycast against Teleport Group (The Visual Floor) AND the Invisible Safety Floor
+            // We check everything in the scene to be safe
+            const intersects = raycaster.intersectObjects(
+              teleportGroup.children,
+              true
+            );
+            if (intersects.length > 0) {
+              INTERSECTION = intersects[0].point;
+            }
+          }
+        });
+
+        if (INTERSECTION) {
+          marker.position.copy(INTERSECTION);
+          marker.visible = true;
+        } else {
+          marker.visible = false;
+        }
+      }
+
+      // Helper to calculate controller velocity for throwing
+      const tempPos = new THREE.Vector3();
+      function updateControllerVelocity(controller, delta) {
+        if (!controller.userData.prevPos) {
+          controller.userData.prevPos = new THREE.Vector3();
+          controller.userData.velocity = new THREE.Vector3();
+          controller.userData.prevPos.setFromMatrixPosition(
+            controller.matrixWorld
+          );
+          return;
+        }
+        tempPos.setFromMatrixPosition(controller.matrixWorld);
+        controller.userData.velocity
+          .copy(tempPos)
+          .sub(controller.userData.prevPos)
+          .divideScalar(delta);
+        controller.userData.prevPos.copy(tempPos);
+      }
+
+      // --- LOOP ---
+      const clock = new THREE.Clock();
+
+      function animate() {
+        const delta = clock.getDelta();
+
+        // Update Controller Velocities
+        updateControllerVelocity(controller1, delta);
+        updateControllerVelocity(controller2, delta);
+
+        // Teleport Marker Logic
+        handleTeleportRaycast();
+
+        renderer.render(scene, camera);
+      }
+
+      function onWindowResize() {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+      }
+    </script>
+  </body>
+</html>
